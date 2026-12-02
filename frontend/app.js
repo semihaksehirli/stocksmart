@@ -20,13 +20,32 @@
     user: JSON.parse(store.get("ss_user") || "null"),
   };
   const isOwner = () => session.user?.role === "owner";
+  // what an employee may do (owners may do everything); an owner sets these on the Team page
+  const ACCESS = {
+    sell: ["Record sales", "Log items sold. Lowers stock.", true],
+    receive: ["Record deliveries", "Log deliveries from suppliers. Raises stock.", true],
+    adjust: ["Adjust stock", "Fix miscounts or damaged items. Can add or remove any amount.", false],
+    history: ["See stock history", "View the full log of sales, deliveries and adjustments.", true],
+  };
+  const can = k => isOwner() || (session.user?.access?.[k] ?? ACCESS[k][2]);
+
+  // ---------- preferences (kept in this browser) ----------
+  const THEME_KEY = "stocksmart.theme", ASSIST_KEY = "stocksmart.assistant.enabled";
+  const getTheme = () => ["light", "dark"].includes(store.get(THEME_KEY)) ? store.get(THEME_KEY) : "system";
+  function applyTheme() {
+    const t = getTheme();
+    if (t === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t;
+  }
+  const assistEnabled = () => store.get(ASSIST_KEY) !== "0";
+  applyTheme();
 
   function saveSession(token, user) {
     session.token = token; session.user = user;
     store.set("ss_token", token); store.set("ss_user", JSON.stringify(user));
   }
+  let meFresh = false;
   function logout() {
-    session.token = null; session.user = null;
+    session.token = null; session.user = null; meFresh = false;
     store.del("ss_token"); store.del("ss_user");
     location.hash = "#/login";
   }
@@ -87,6 +106,8 @@
     suppliers: '<path d="M1 7h13v10H1zM14 10h4l3 3v4h-7z"/><circle cx="5.5" cy="18" r="2"/><circle cx="17.5" cy="18" r="2"/>',
     assistant: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/>',
     pos: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M7 20h10M12 16v4M7 8h4"/>',
+    team: '<circle cx="9" cy="8" r="3.5"/><path d="M2 20c0-3.9 3.1-7 7-7s7 3.1 7 7M16 4.5a3.5 3.5 0 0 1 0 7M22 20c0-3-1.8-5.600-4.500-6.500"/>',
+    settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
     copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
     back: '<path d="M15 18l-6-6 6-6"/>',
     search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
@@ -110,6 +131,13 @@
     </div>`;
   }
 
+  // ---------- barcodes (UPC / EAN) ----------
+  // A USB barcode scanner types the digits like a keyboard and presses Enter.
+  const codeDigits = v => String(v ?? "").replace(/[\s-]/g, "");
+  const isCode = v => /^\d{8,14}$/.test(codeDigits(v));
+  const sameCode = (a, b) => !!a && !!b && codeDigits(a).replace(/^0+/, "") === codeDigits(b).replace(/^0+/, "");   // UPC-A 0123… equals EAN-13 00123…
+  const byCode = (list, code) => list.find(p => sameCode(p.upc, code));
+
   // ---------- cached reference data ----------
   const cache = { suppliers: null };
   async function suppliers(force = false) {
@@ -123,10 +151,11 @@
     ["dashboard", "Dashboard"],
     ["products", "Products"],
     ["record", "Record stock"],
-    ["history", "History"],
+    ["history", "History", null, "history"],
     ["suppliers", "Suppliers"],
-    ["assistant", "Assistant"],
     ["pos", "Point of sale", "owner"],
+    ["team", "Team", "owner"],
+    ["settings", "Settings"],
   ];
 
   function shell(active) {
@@ -135,7 +164,7 @@
         <aside class="side">
           <div class="brand"><span class="brand-mark" aria-hidden="true"></span>StockSmart</div>
           <nav class="nav" aria-label="Main">
-            ${NAV.filter(n => !n[2] || isOwner()).map(([k, label]) => `<a href="#/${k}" ${k === active ? 'aria-current="page"' : ""} title="${label}">${icon(k)}<span>${label}</span></a>`).join("")}
+            ${NAV.filter(n => (!n[2] || isOwner()) && (!n[3] || can(n[3]))).map(([k, label]) => `<a href="#/${k}" ${k === active ? 'aria-current="page"' : ""} title="${label}">${icon(k)}<span>${label}</span></a>`).join("")}
           </nav>
           <div class="side-foot">
             <strong>${esc(session.user?.username)}</strong>
@@ -188,7 +217,7 @@
         const t = await api("/auth/login", { method: "POST", body: { username, password } });
         session.token = t.access_token;
         const me = await api("/auth/me").catch(() => ({ username, role: t.role }));
-        saveSession(t.access_token, { username: me.username, role: me.role });
+        saveSession(t.access_token, { username: me.username, role: me.role, access: me.access });
         cache.suppliers = null;
         location.hash = "#/dashboard";
       } catch (ex) {
@@ -198,11 +227,33 @@
     };
   }
 
+  // A ready-to-send reorder email for one supplier (opens in the user's mail app; they can edit it first).
+  // Pass one product for a single-item email, or several for one combined email.
+  function reorderMailto(items, s) {
+    const qtyFor = p => Math.max(1, Math.max(p.reorder_level * 3, p.reorder_level + 1) - p.quantity);   // top back up to 3x the reorder level
+    const lines = items.length === 1
+      ? [
+        "We'd like to place a reorder:", "",
+        `  Product: ${items[0].name}`, `  SKU: ${items[0].sku}`, `  Quantity: ${qtyFor(items[0])}`, "",
+        `We currently have ${items[0].quantity} on hand, which is at or below our reorder level of ${items[0].reorder_level}.`,
+      ]
+      : [
+        "We'd like to place a reorder for the following products:", "",
+        ...items.map(p => `  - ${p.name} (${p.sku}): ${qtyFor(p)}  [${p.quantity} on hand, reorder level ${p.reorder_level}]`), "",
+        "All of these are at or below our reorder levels.",
+      ];
+    const body = [`Hello ${s.name},`, "", ...lines, "", "Please confirm availability, the price, and when we can expect delivery.", "", "Thank you,"].join("\r\n");
+    const subject = items.length === 1 ? `Reorder request: ${items[0].name} (${items[0].sku})` : `Reorder request: ${items.length} products`;
+    return `mailto:${s.email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+  }
+
   async function viewDashboard() {
     const view = shell("dashboard");
     const [d, low, sups] = await Promise.all([api("/reports/dashboard"), api("/alerts/low-stock"), suppliers()]);
     const n = low.length;
     const topMax = Math.max(1, ...d.top_sellers.map(t => t.units_sold));
+    // low-stock products grouped by supplier (only suppliers we have an email for)
+    const combined = sups.filter(x => x.email).map(x => [x, low.filter(p => p.supplier_id === x.id)]).filter(([, items]) => items.length);
     view.innerHTML = `
       <section class="hero ${n ? "" : "all-good"}">
         <h1 class="hero-line">${n ? `<span class="count">${plural(n, "item", "items")}</span> ${n === 1 ? "needs" : "need"} reordering` : `<span class="count">All stocked</span> nothing to reorder`}</h1>
@@ -216,8 +267,10 @@
             return `<li>
               <div><div class="pname">${esc(p.name)}</div><div class="supplier"><span class="sku">${esc(p.sku)}</span>${s ? ` · ${esc(s.name)}` : ""}</div></div>
               ${gauge(p.quantity, p.reorder_level)}
-              ${s?.email ? `<a class="btn small" href="mailto:${esc(s.email)}?subject=${encodeURIComponent(`Reorder: ${p.name} (${p.sku})`)}">Email supplier</a>` : `<a class="btn small" href="#/record?product=${p.id}&type=delivery">Log delivery</a>`}
-            </li>`; }).join("")}</ul>` : `<p class="empty">Nothing is running low.</p>`}
+              ${s?.email ? `<a class="btn small" href="${esc(reorderMailto([p], s))}">Email supplier</a>` : `<a class="btn small" href="#/record?product=${p.id}&type=delivery">Log delivery</a>`}
+            </li>`; }).join("")}</ul>
+          ${combined.length ? `<div class="combine"><h3>Or send one email per supplier</h3><p class="hint">Lists everything that supplier needs in a single message.</p>
+            ${combined.map(([sup, items]) => `<div class="combine-row"><div><strong>${esc(sup.name)}</strong><div class="hint">${plural(items.length, "item", "items")}: ${esc(items.map(i => i.name).join(", "))}</div></div><a class="btn small" href="${esc(reorderMailto(items, sup))}">${items.length > 1 ? `Email all ${items.length}` : "Email"}</a></div>`).join("")}</div>` : ""}` : `<p class="empty">Nothing is running low.</p>`}
         </section>
         <div>
           <div class="stats">
@@ -251,7 +304,7 @@
           <button class="btn primary" id="add">Add product</button></div>` : ""}
       </div>
       <div class="toolbar">
-        <div class="search">${icon("search")}<input class="input" id="q" type="search" placeholder="Search by name or SKU" aria-label="Search products"></div>
+        <div class="search">${icon("search")}<input class="input" id="q" type="search" placeholder="Search by name or SKU, or scan a barcode" aria-label="Search products"></div>
         <select class="input" id="cat" aria-label="Category"><option value="">All categories</option>${cats.map(c => `<option>${esc(c)}</option>`).join("")}</select>
         <select class="input" id="status" aria-label="Stock status"><option value="">Any stock level</option><option value="low">Low stock only</option></select>
       </div>
@@ -263,10 +316,10 @@
     const $rows = view.querySelector("#rows"), $q = view.querySelector("#q"), $cat = view.querySelector("#cat"), $st = view.querySelector("#status");
     const draw = () => {
       const q = $q.value.trim().toLowerCase(), c = $cat.value, st = $st.value;
-      const list = products.filter(p => (!q || p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q)) && (!c || p.category === c) && (!st || p.is_low_stock));
+      const list = products.filter(p => (!q || p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q) || (p.upc || "").includes(codeDigits(q))) && (!c || p.category === c) && (!st || p.is_low_stock));
       $rows.innerHTML = list.length ? list.map(p => `
         <tr>
-          <td><div class="pname">${esc(p.name)}</div><div class="sku">${esc(p.sku)}</div></td>
+          <td><div class="pname">${esc(p.name)}</div><div class="sku">${esc(p.sku)}${p.upc ? ` · <span class="upc">${esc(p.upc)}</span>` : ""}</div></td>
           <td class="hide-sm">${esc(p.category)}</td>
           <td class="hide-sm">${esc(supplierName(sups, p.supplier_id)) || '<span class="hint">None</span>'}</td>
           <td class="num">${money(p.price)}</td>
@@ -277,6 +330,14 @@
         </tr>`).join("") : `<tr><td colspan="8" class="empty">No products match. Try a different search${isOwner() ? " or add a product" : ""}.</td></tr>`;
     };
     [$q, $cat, $st].forEach(el => el.addEventListener("input", draw));
+    $q.addEventListener("keydown", e => {   // the scanner's Enter: say what it found, then get ready for the next scan
+      if (e.key !== "Enter" || !isCode($q.value)) return;
+      e.preventDefault();
+      const code = codeDigits($q.value), hit = byCode(products, code);
+      if (hit) { toast(`${hit.name}: ${hit.quantity} on hand.`); $q.select(); }
+      else if (isOwner()) { toast("No product has that barcode yet. Add it below.", "error"); productForm(null, sups, { upc: code }); }
+      else toast(`No product has the barcode ${code}.`, "error");
+    });
     draw();
 
     if (isOwner()) {
@@ -323,6 +384,11 @@
     };
     $modal.showModal();
     form.querySelector("input:not([readonly]), select, textarea")?.focus();
+    form.querySelector('input[name="upc"]')?.addEventListener("keydown", e => {   // a scanner's Enter must not submit the form early
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      form.querySelector('input[name="price"]')?.focus();
+    });
   }
 
   const modalHead = title => `<div class="modal-head"><h2>${esc(title)}</h2><button type="button" class="btn small" data-close aria-label="Close">${icon("close")}</button></div>`;
@@ -332,7 +398,7 @@
       <div class="modal-foot"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">${esc(action)}</button></div></form>`, run);
   }
 
-  function productForm(p, sups) {
+  function productForm(p, sups, preset = {}) {
     const editing = !!p;
     openModal(`<form novalidate>
       ${modalHead(editing ? `Edit ${p.name}` : "Add product")}
@@ -340,6 +406,7 @@
         <label class="field">SKU<input class="input" name="sku" value="${esc(p?.sku)}" ${editing ? "readonly" : "required"} placeholder="COF-004"></label>
         <label class="field">Category<input class="input" name="category" value="${esc(p?.category ?? "General")}" list="cat-list"></label>
         <label class="field span-2">Name<input class="input" name="name" value="${esc(p?.name)}" required></label>
+        <label class="field span-2">Barcode (UPC / EAN)<input class="input" name="upc" inputmode="numeric" autocomplete="off" value="${esc(p?.upc ?? preset.upc)}" placeholder="Click here, then scan the product"><span class="hint">Optional. Scan it with a barcode scanner or type the digits.</span></label>
         <label class="field">Selling price ($)<input class="input" name="price" type="number" min="0" step="0.01" value="${p?.price ?? ""}" required></label>
         <label class="field">Cost ($)<input class="input" name="cost" type="number" min="0" step="0.01" value="${p?.cost ?? ""}" required></label>
         ${editing ? `<label class="field">On hand<input class="input" value="${p.quantity}" readonly><span class="hint">Change stock from Record stock.</span></label>`
@@ -351,7 +418,10 @@
       <div class="modal-foot"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">${editing ? "Save changes" : "Add product"}</button></div>
     </form>`, async f => {
       const num = (v, fallback) => v === "" ? fallback : Number(v);
+      const upc = codeDigits(f.upc.value);
+      if (upc && !isCode(upc)) throw new Error("The barcode should be 8 to 14 digits, numbers only.");
       const body = {
+        upc: upc || null,
         name: f.name.value.trim(), category: f.category.value.trim() || "General",
         price: num(f.price.value, NaN), cost: num(f.cost.value, NaN),
         reorder_level: num(f.reorder_level.value, 5),
@@ -370,25 +440,27 @@
   async function viewRecord(params) {
     const view = shell("record");
     const products = await api("/products");
-    const owner = isOwner();
-    let type = ["sale", "delivery", "adjustment"].includes(params.get("type")) ? params.get("type") : "sale";
-    if (type === "adjustment" && !owner) type = "sale";
+    const KEY = { sale: "sell", delivery: "receive", adjustment: "adjust" };
+    const allowed = Object.keys(KEY).filter(t => can(KEY[t]));
+    if (!allowed.length) {
+      view.innerHTML = `<div class="page-head"><div><h1>Record stock</h1></div></div><div class="panel"><h2>You can't record stock yet</h2><p class="sub">An owner needs to give your account access to this. Ask them to turn it on.</p></div>`;
+      return;
+    }
+    let type = allowed.includes(params.get("type")) ? params.get("type") : allowed[0];
     let selected = products.find(p => p.id === +params.get("product")) || null;
 
     view.innerHTML = `
-      <div class="page-head"><div><h1>Record stock</h1><p class="sub">Log a sale, a delivery from a supplier, or ${owner ? "an adjustment for damaged or miscounted items" : "ask an owner to make adjustments"}.</p></div></div>
+      <div class="page-head"><div><h1>Record stock</h1><p class="sub">Log a sale, a delivery from a supplier, or ${can("adjust") ? "an adjustment for damaged or miscounted items" : "ask an owner to make adjustments"}.</p></div></div>
       <div class="record">
         <form class="panel" id="mv" novalidate>
           <div class="field" style="display:grid;gap:6px"><span style="font-size:13px;font-weight:600;color:var(--muted)">Type</span>
             <div class="seg" role="group" aria-label="Movement type">
-              <button type="button" data-t="sale">Sale</button>
-              <button type="button" data-t="delivery">Delivery</button>
-              <button type="button" data-t="adjustment" ${owner ? "" : 'disabled title="Owners only"'}>Adjustment</button>
+              ${[["sale", "Sale"], ["delivery", "Delivery"], ["adjustment", "Adjustment"]].map(([t, l]) => `<button type="button" data-t="${t}" ${allowed.includes(t) ? "" : 'disabled title="Ask an owner for access"'}>${l}</button>`).join("")}
             </div>
           </div>
           <label class="field">Product
             <div class="combo">
-              <input class="input" id="pq" role="combobox" aria-expanded="false" aria-controls="plist" autocomplete="off" placeholder="Type a name or SKU">
+              <input class="input" id="pq" role="combobox" aria-expanded="false" aria-controls="plist" autocomplete="off" placeholder="Type a name or SKU, or scan a barcode">
               <ul class="combo-list" id="plist" role="listbox" hidden></ul>
             </div>
           </label>
@@ -405,7 +477,7 @@
 
     const $pq = view.querySelector("#pq"), $list = view.querySelector("#plist"), $qty = view.querySelector("#qty");
     const $prev = view.querySelector("#preview"), $err = view.querySelector("#mv-err"), $save = view.querySelector("#save"), $hint = view.querySelector("#qty-hint");
-    let active = -1, matches = [];
+    let active = -1, matches = [], scanned = false;
 
     const LABEL = { sale: "Record sale", delivery: "Record delivery", adjustment: "Record adjustment" };
     const change = () => { const q = parseInt($qty.value, 10) || 0; return type === "sale" ? -q : q; };
@@ -434,7 +506,7 @@
     }
     function drawList() {
       const q = $pq.value.trim().toLowerCase();
-      matches = products.filter(p => !q || p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q)).slice(0, 30);
+      matches = products.filter(p => !q || p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q) || (p.upc || "").includes(codeDigits(q))).slice(0, 30);
       active = matches.length ? 0 : -1;
       $list.innerHTML = matches.length ? matches.map((p, i) => `<li role="option" id="opt-${p.id}" data-id="${p.id}" aria-selected="${i === active}"><span><span class="pname">${esc(p.name)}</span> <span class="sku">${esc(p.sku)}</span></span><span class="hint">${p.quantity} on hand</span></li>`).join("")
         : `<li class="hint" aria-disabled="true">No product matches “${esc($pq.value)}”.</li>`;
@@ -445,17 +517,25 @@
     }
     $pq.addEventListener("focus", () => { $pq.select(); drawList(); });
     $pq.addEventListener("input", () => { selected = null; paint(); drawList(); });
-    $pq.addEventListener("keydown", e => {
+    $pq.addEventListener("keydown", async e => {
+      if (e.key === "Enter" && isCode($pq.value)) {   // a barcode scan: jump straight to that product
+        e.preventDefault();
+        const code = codeDigits($pq.value), hit = byCode(products, code);
+        if (hit) { scanned = true; pick(hit); }
+        else if (isOwner()) { toast("No product has that barcode yet. Add it now.", "error"); productForm(null, await suppliers(), { upc: code }); }
+        else { toast(`No product has the barcode ${code}.`, "error"); $pq.select(); }
+        return;
+      }
       if ($list.hidden || !matches.length) return;
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
         active = (active + (e.key === "ArrowDown" ? 1 : -1) + matches.length) % matches.length;
         $list.querySelectorAll("li").forEach((li, i) => li.setAttribute("aria-selected", i === active));
         $list.children[active]?.scrollIntoView({ block: "nearest" });
-      } else if (e.key === "Enter") { e.preventDefault(); pick(matches[active]); }
+      } else if (e.key === "Enter") { e.preventDefault(); scanned = false; pick(matches[active]); }
       else if (e.key === "Escape") openList(false);
     });
-    $list.addEventListener("mousedown", e => { const li = e.target.closest("[data-id]"); if (li) { e.preventDefault(); pick(products.find(p => p.id === +li.dataset.id)); } });
+    $list.addEventListener("mousedown", e => { const li = e.target.closest("[data-id]"); if (li) { e.preventDefault(); scanned = false; pick(products.find(p => p.id === +li.dataset.id)); } });
     $pq.addEventListener("blur", () => setTimeout(() => openList(false), 100));
 
     view.querySelectorAll("[data-t]").forEach(b => b.onclick = () => { type = b.dataset.t; paint(); });
@@ -477,7 +557,9 @@
         const m = await api("/movements", { method: "POST", body: { product_id: selected.id, type, quantity: q, note: view.querySelector("#note").value.trim() || null } });
         selected.quantity = m.quantity_after;
         toast(`Recorded ${type} of ${Math.abs(m.change)} × ${selected.name}. ${m.quantity_after} on hand.`);
-        $qty.value = 1; view.querySelector("#note").value = ""; paint();
+        $qty.value = 1; view.querySelector("#note").value = "";
+        if (scanned) { selected = null; $pq.value = ""; scanned = false; paint(); $pq.focus(); }   // ready for the next scan
+        else paint();
       } catch (ex) { $err.textContent = ex.message; }
       finally { $save.disabled = false; }
     };
@@ -488,33 +570,35 @@
   }
 
   async function viewHistory(params) {
+    if (!can("history")) { location.hash = "#/dashboard"; return; }
     const view = shell("history");
     const pid = params.get("product") || "";
     const [products, moves] = await Promise.all([api("/products"), api(`/movements?limit=300${pid ? `&product_id=${pid}` : ""}`)]);
     const byId = Object.fromEntries(products.map(p => [p.id, p]));
     view.innerHTML = `
-      <div class="page-head"><div><h1>History</h1><p class="sub">Every sale, delivery and adjustment, newest first.</p></div></div>
+      <div class="page-head"><div><h1>History</h1><p class="sub">Every sale, delivery and adjustment, newest first, with who made it.</p></div></div>
       <div class="toolbar">
         <select class="input" id="pf" aria-label="Filter by product"><option value="">All products</option>${products.map(p => `<option value="${p.id}" ${String(p.id) === pid ? "selected" : ""}>${esc(p.name)} (${esc(p.sku)})</option>`).join("")}</select>
         <select class="input" id="tf" aria-label="Filter by type"><option value="">All types</option><option value="sale">Sales</option><option value="delivery">Deliveries</option><option value="adjustment">Adjustments</option></select>
+        <select class="input" id="wf" aria-label="Filter by person"><option value="">Everyone</option>${[...new Set(moves.map(m => m.recorded_by).filter(Boolean))].sort().map(n => `<option>${esc(n)}</option>`).join("")}</select>
       </div>
       <div class="table-wrap"><table>
-        <thead><tr><th>When</th><th>Product</th><th>Type</th><th class="num">Change</th><th class="num">On hand after</th><th class="hide-sm">Note</th></tr></thead>
+        <thead><tr><th>When</th><th>Product</th><th>Type</th><th class="num">Change</th><th class="num hide-sm">On hand after</th><th>By</th><th class="hide-sm">Note</th></tr></thead>
         <tbody id="rows"></tbody></table></div>`;
-    const $rows = view.querySelector("#rows"), $tf = view.querySelector("#tf");
+    const $rows = view.querySelector("#rows"), $tf = view.querySelector("#tf"), $wf = view.querySelector("#wf");
     const draw = () => {
-      const list = moves.filter(m => !$tf.value || m.type === $tf.value);
+      const list = moves.filter(m => (!$tf.value || m.type === $tf.value) && (!$wf.value || m.recorded_by === $wf.value));
       $rows.innerHTML = list.length ? list.map(m => {
         const p = byId[m.product_id];
         return `<tr><td>${when(m.created_at)}</td>
           <td><div class="pname">${esc(p?.name ?? `Product ${m.product_id}`)}</div><div class="sku">${esc(p?.sku)}</div></td>
           <td><span class="pill ${m.type}">${m.type[0].toUpperCase() + m.type.slice(1)}</span></td>
           <td class="num ${m.change < 0 ? "chg-neg" : "chg-pos"}">${m.change > 0 ? "+" : "−"}${Math.abs(m.change)}</td>
-          <td class="num">${m.quantity_after}</td><td class="hide-sm">${esc(m.note)}</td></tr>`;
-      }).join("") : `<tr><td colspan="6" class="empty">No stock changes recorded yet. <a href="#/record">Record one</a>.</td></tr>`;
+          <td class="num hide-sm">${m.quantity_after}</td><td>${m.recorded_by ? esc(m.recorded_by) : '<span class="hint" title="Made before names were recorded">—</span>'}</td><td class="hide-sm">${esc(m.note)}</td></tr>`;
+      }).join("") : `<tr><td colspan="7" class="empty">No stock changes match. <a href="#/record">Record one</a>.</td></tr>`;
     };
     view.querySelector("#pf").onchange = e => { location.hash = `#/history${e.target.value ? `?product=${e.target.value}` : ""}`; };
-    $tf.onchange = draw;
+    $tf.onchange = draw; $wf.onchange = draw;
     draw();
   }
 
@@ -550,40 +634,133 @@
     });
   }
 
+  // ---------- floating assistant (a draggable blob) ----------
   const chatLog = [];
-  async function viewAssistant() {
-    const view = shell("assistant");
-    view.innerHTML = `
-      <div class="page-head"><div><h1>Assistant</h1><p class="sub">Ask about stock in plain English. It can also record sales and deliveries.</p></div>
-        <div class="toolbar" style="margin:0">${chatLog.length ? '<button class="btn small" id="clear">New chat</button>' : ""}${isOwner() ? '<a class="btn small" href="#/ai">AI providers</a>' : ""}</div></div>
-      <div class="chat">
-        <div class="chat-log" id="log"></div>
-        <form class="chat-form" id="ask"><input class="input" id="msg" placeholder="e.g. What's running low?" autocomplete="off" aria-label="Message"><button class="btn primary" type="submit">Send</button></form>
-      </div>`;
-    const $log = view.querySelector("#log"), $msg = view.querySelector("#msg");
-    const examples = ["What's running low?", "Check COF-002", "Sold 3 SNK-001", "Received 12 DAI-002", "Give me a report"];
-    const draw = () => {
-      $log.innerHTML = chatLog.length ? chatLog.map(m => `<div class="msg ${m.who} ${m.thinking ? "thinking" : ""}">${esc(m.text)}${m.via ? `<div class="via" ${m.skipped?.length ? `title="${esc("Skipped: " + m.skipped.join(" | "))}"` : ""}>${esc(m.via)}</div>` : ""}</div>`).join("")
-        : `<div class="chat-intro">Try one of these:<div class="chips">${examples.map(x => `<button type="button" class="chip">${esc(x)}</button>`).join("")}</div></div>`;
-      $log.scrollTop = $log.scrollHeight;
-      $log.querySelectorAll(".chip").forEach(c => c.onclick = () => send(c.textContent));
-    };
-    async function send(text) {
-      text = text.trim(); if (!text) return;
-      const history = chatLog.filter(m => !m.thinking && !m.error).slice(-8).map(m => ({ role: m.who === "user" ? "user" : "assistant", content: m.text }));
-      chatLog.push({ who: "user", text }); const pending = { who: "bot", text: "Thinking…", thinking: true }; chatLog.push(pending);
-      $msg.value = ""; draw();
-      try {
-        const r = await api("/assistant", { method: "POST", body: { message: text, history } });
-        pending.text = r.reply; pending.thinking = false; pending.skipped = r.skipped;
-        pending.via = r.mode === "ai" ? `Answered by ${r.provider}${r.model ? ` · ${r.model}` : ""}${r.skipped.length ? ` (${r.skipped.length} skipped)` : ""}`
-                                      : "Built-in mode" + (isOwner() ? " · add a free AI provider for plain-English questions" : "");
-      } catch (e) { pending.text = e.message; pending.thinking = false; pending.error = true; }
-      draw(); $msg.focus();
+  const assist = { blob: null, panel: null, open: false, pos: null };
+  const BLOB = 56, MARGIN = 12, POS_KEY = "stocksmart.assistant.pos";
+  const clampPos = p => ({
+    x: Math.min(Math.max(MARGIN, p.x), Math.max(MARGIN, window.innerWidth - BLOB - MARGIN)),
+    y: Math.min(Math.max(MARGIN, p.y), Math.max(MARGIN, window.innerHeight - BLOB - MARGIN)),
+  });
+
+  // the left or right edge, whichever the blob is closer to
+  const snapX = x => x + BLOB / 2 < window.innerWidth / 2 ? MARGIN : Math.max(MARGIN, window.innerWidth - BLOB - MARGIN);
+
+  function placeAssistant() {
+    const { blob, panel } = assist; if (!blob) return;
+    if (!assist.pos) {
+      try { assist.pos = JSON.parse(localStorage.getItem(POS_KEY)); } catch { assist.pos = null; }
+      if (!assist.pos) assist.pos = { x: window.innerWidth - BLOB - 20, y: window.innerHeight - BLOB - 20 };
     }
-    view.querySelector("#ask").onsubmit = e => { e.preventDefault(); send($msg.value); };
-    view.querySelector("#clear")?.addEventListener("click", () => { chatLog.length = 0; route(); });
-    draw(); $msg.focus();
+    assist.pos = clampPos(assist.pos);
+    if (!assist.dragging) assist.pos.x = snapX(assist.pos.x);   // it only rests against the left or right edge
+    blob.style.left = assist.pos.x + "px"; blob.style.top = assist.pos.y + "px";
+    // the panel opens beside the blob, on whichever side has room
+    const pw = Math.min(380, window.innerWidth - 2 * MARGIN), ph = Math.min(520, window.innerHeight - 2 * MARGIN);
+    const left = assist.pos.x + BLOB / 2 > window.innerWidth / 2 ? assist.pos.x + BLOB - pw : assist.pos.x;
+    const top = assist.pos.y + BLOB / 2 > window.innerHeight / 2 ? assist.pos.y - ph - 10 : assist.pos.y + BLOB + 10;
+    panel.style.width = pw + "px"; panel.style.height = ph + "px";
+    panel.style.left = Math.min(Math.max(MARGIN, left), window.innerWidth - pw - MARGIN) + "px";
+    panel.style.top = Math.min(Math.max(MARGIN, top), window.innerHeight - ph - MARGIN) + "px";
+  }
+
+  function setAssistantOpen(open) {
+    assist.open = open; if (!assist.blob) return;
+    assist.panel.hidden = !open;
+    assist.blob.setAttribute("aria-expanded", String(open));
+    assist.blob.classList.toggle("is-open", open);
+    if (open) { placeAssistant(); drawChat(); assist.panel.querySelector("#msg").focus(); }
+  }
+
+  function drawChat() {
+    const $log = assist.panel.querySelector("#log");
+    const examples = ["What's running low?", "Check COF-002", "Sold 3 SNK-001", "Received 12 DAI-002", "Give me a report"];
+    $log.innerHTML = chatLog.length ? chatLog.map(m => `<div class="msg ${m.who} ${m.thinking ? "thinking" : ""}">${esc(m.text)}${m.via ? `<div class="via" ${m.skipped?.length ? `title="${esc("Skipped: " + m.skipped.join(" | "))}"` : ""}>${esc(m.via)}</div>` : ""}</div>`).join("")
+      : `<div class="chat-intro">Ask about stock in plain English. Try one of these:<div class="chips">${examples.map(x => `<button type="button" class="chip">${esc(x)}</button>`).join("")}</div></div>`;
+    $log.scrollTop = $log.scrollHeight;
+    $log.querySelectorAll(".chip").forEach(c => c.onclick = () => sendChat(c.textContent));
+    assist.panel.querySelector("#clear").hidden = !chatLog.length;
+    assist.panel.querySelector("#providers").hidden = !isOwner();
+  }
+
+  async function sendChat(text) {
+    text = text.trim(); if (!text) return;
+    const $msg = assist.panel.querySelector("#msg");
+    const history = chatLog.filter(m => !m.thinking && !m.error).slice(-8).map(m => ({ role: m.who === "user" ? "user" : "assistant", content: m.text }));
+    chatLog.push({ who: "user", text }); const pending = { who: "bot", text: "Thinking…", thinking: true }; chatLog.push(pending);
+    $msg.value = ""; drawChat();
+    try {
+      const r = await api("/assistant", { method: "POST", body: { message: text, history } });
+      pending.text = r.reply; pending.thinking = false; pending.skipped = r.skipped;
+      pending.via = r.mode === "ai" ? `Answered by ${r.provider}${r.model ? ` · ${r.model}` : ""}${r.skipped.length ? ` (${r.skipped.length} skipped)` : ""}`
+                                    : "Built-in mode" + (isOwner() ? " · add a free AI provider for plain-English questions" : "");
+    } catch (e) { pending.text = e.message; pending.thinking = false; pending.error = true; }
+    if (assist.panel) { drawChat(); $msg.focus(); }
+  }
+
+  function mountAssistant() {
+    if (assist.blob) return;
+    const blob = document.createElement("button");
+    blob.type = "button"; blob.className = "assist-blob"; blob.id = "assist-blob";
+    blob.setAttribute("aria-label", "Assistant (drag to move)"); blob.setAttribute("aria-expanded", "false"); blob.title = "Assistant · drag to move";
+    blob.innerHTML = icon("assistant");
+    const panel = document.createElement("section");
+    panel.className = "assist-panel"; panel.hidden = true; panel.setAttribute("aria-label", "Assistant");
+    panel.innerHTML = `
+      <header class="assist-head"><strong>Assistant</strong>
+        <span class="assist-actions"><button type="button" class="btn small" id="clear" hidden>New chat</button><a class="btn small" id="providers" href="#/ai" hidden>AI providers</a><button type="button" class="btn small" id="close" aria-label="Close assistant">✕</button></span></header>
+      <div class="chat-log" id="log"></div>
+      <form class="chat-form" id="ask"><input class="input" id="msg" placeholder="e.g. What's running low?" autocomplete="off" aria-label="Message"><button class="btn primary" type="submit">Send</button></form>`;
+    document.body.append(panel, blob);
+    Object.assign(assist, { blob, panel });
+
+    // drag to move; a press that barely moves is a click and toggles the chat
+    let drag = null;
+    blob.addEventListener("pointerdown", e => {
+      drag = { sx: e.clientX, sy: e.clientY, ox: assist.pos.x, oy: assist.pos.y, moved: false };
+      blob.setPointerCapture(e.pointerId);
+    });
+    blob.addEventListener("pointermove", e => {
+      if (!drag) return;
+      const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+      if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+      drag.moved = true; assist.dragging = true; blob.classList.add("dragging");
+      assist.pos = clampPos({ x: drag.ox + dx, y: drag.oy + dy }); placeAssistant();
+    });
+    const end = e => {
+      if (!drag) return;
+      const moved = drag.moved; drag = null; assist.dragging = false; blob.classList.remove("dragging");
+      if (moved) { placeAssistant(); try { localStorage.setItem(POS_KEY, JSON.stringify(assist.pos)); } catch {} }   // let go: slide to the nearest side
+      else if (e.type === "pointerup") setAssistantOpen(!assist.open);
+    };
+    blob.addEventListener("pointerup", end); blob.addEventListener("pointercancel", end);
+    blob.addEventListener("keydown", e => {   // keyboard: Enter/Space toggles, arrows nudge
+      const step = e.shiftKey ? 40 : 12, d = { ArrowLeft: [-window.innerWidth, 0], ArrowRight: [window.innerWidth, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setAssistantOpen(!assist.open); }
+      else if (d) { e.preventDefault(); assist.pos = clampPos({ x: assist.pos.x + d[0], y: assist.pos.y + d[1] }); placeAssistant(); try { localStorage.setItem(POS_KEY, JSON.stringify(assist.pos)); } catch {} }
+    });
+    panel.querySelector("#close").onclick = () => { setAssistantOpen(false); blob.focus(); };
+    panel.querySelector("#clear").onclick = () => { chatLog.length = 0; drawChat(); panel.querySelector("#msg").focus(); };
+    panel.querySelector("#providers").onclick = () => setAssistantOpen(false);
+    panel.querySelector("#ask").onsubmit = e => { e.preventDefault(); sendChat(panel.querySelector("#msg").value); };
+    panel.addEventListener("keydown", e => { if (e.key === "Escape") { setAssistantOpen(false); blob.focus(); } });
+    window.addEventListener("resize", placeAssistant);
+    placeAssistant();
+  }
+
+  const syncAssistant = () => assistEnabled() ? mountAssistant() : unmountAssistant();
+
+  function unmountAssistant() {
+    if (!assist.blob) return;
+    assist.blob.remove(); assist.panel.remove(); assist.blob = assist.panel = null; assist.open = false;
+  }
+
+  // old #/assistant links open the floating chat over the dashboard
+  async function viewAssistant() {
+    if (!assistEnabled()) { store.set(ASSIST_KEY, "1"); syncAssistant(); }
+    if (!document.getElementById("view")) await viewDashboard();
+    history.replaceState(null, "", "#/dashboard");
+    setAssistantOpen(true);
   }
 
   // ---------- AI providers for the assistant ----------
@@ -597,13 +774,13 @@
   };
 
   async function viewAi() {
-    if (!isOwner()) { location.hash = "#/assistant"; return; }
-    const view = shell("assistant");
+    if (!isOwner()) { location.hash = "#/settings"; return; }
+    const view = shell("settings");
     const [list, presets] = await Promise.all([api("/ai/providers"), aiPresets || api("/ai/presets")]);
     aiPresets = presets;
     const cards = presets.map(p => `<button type="button" class="prov" data-preset="${p.preset}"><span class="prov-name">${esc(p.label)}</span><span class="prov-desc">${esc(p.free)}</span></button>`).join("");
     view.innerHTML = `
-      <a href="#/assistant" class="back">${icon("back")}Assistant</a>
+      <a href="#/settings" class="back">${icon("back")}Settings</a>
       <div class="page-head"><div><h1>AI providers</h1><p class="sub">The assistant asks these in order. When one reaches its free limit it rests and the next one answers. If none can answer, the assistant uses built-in mode.</p></div>
         ${list.length ? '<button class="btn primary" id="add">Add a provider</button>' : ""}</div>
       ${list.length ? `<ol class="ai-list">${list.map((p, i) => {
@@ -946,13 +1123,161 @@ X-StockSmart-Signature: sha256=&lt;HMAC-SHA256 of body with your secret&gt;
     };
   }
 
+  // ---------- settings ----------
+  async function viewSettings() {
+    const view = shell("settings");
+    const providers = isOwner() ? await api("/ai/providers").catch(() => null) : null;
+    const team = isOwner() ? await api("/team").catch(() => null) : null;
+    const staff = (team || []).filter(u => u.role !== "owner");
+    const theme = getTheme();
+    const seg = (name, opts, cur) => `<div class="opt" role="radiogroup">${opts.map(([v, l]) => `<label><input type="radio" name="${name}" value="${v}" ${v === cur ? "checked" : ""}><span>${l}</span></label>`).join("")}</div>`;
+    view.innerHTML = `
+      <div class="page-head"><div><h1>Settings</h1><p class="sub">Your account, how StockSmart looks, the assistant, and the services it connects to.</p></div></div>
+
+      <section class="panel set-sec">
+        <h2>Account</h2>
+        <dl class="set-dl"><dt>Username</dt><dd>${esc(session.user?.username)}</dd><dt>Role</dt><dd>${isOwner() ? "Owner · full access" : "Employee"}</dd>${isOwner() ? "" : `<dt>You can</dt><dd>${esc(["Look up products, the dashboard and low-stock alerts", ...Object.keys(ACCESS).filter(can).map(k => ACCESS[k][0].toLowerCase())].join(", "))}</dd>`}</dl>
+        <form id="pw" class="set-form" novalidate>
+          <h3>Change password</h3>
+          <label class="field">Current password<input class="input" name="cur" type="password" autocomplete="current-password" required></label>
+          <label class="field">New password<input class="input" name="new" type="password" autocomplete="new-password" minlength="8" required></label>
+          <label class="field">Repeat new password<input class="input" name="rep" type="password" autocomplete="new-password" required></label>
+          <p class="err" id="pw-err"></p>
+          <div><button class="btn primary" type="submit">Update password</button></div>
+        </form>
+        <div class="set-row"><div><strong>Log out</strong><p class="sub">End this session on this device.</p></div><button class="btn" id="out">Log out</button></div>
+      </section>
+
+      <section class="panel set-sec">
+        <h2>Appearance</h2>
+        <div class="set-row"><div><strong>Theme</strong><p class="sub">“System” follows your device.</p></div>${seg("theme", [["system", "System"], ["light", "Light"], ["dark", "Dark"]], theme)}</div>
+      </section>
+
+      <section class="panel set-sec">
+        <h2>Assistant</h2>
+        <div class="set-row"><div><strong>Show the floating assistant</strong><p class="sub">The round chat button you can drag around the screen.</p></div>${seg("assist", [["1", "On"], ["0", "Off"]], assistEnabled() ? "1" : "0")}</div>
+        <div class="set-row"><div><strong>Button position</strong><p class="sub">Put the button back in the bottom-right corner.</p></div><button class="btn" id="reset-pos">Reset position</button></div>
+        <div class="set-row"><div><strong>Chat history</strong><p class="sub">${plural(chatLog.length, "message", "messages")} in this session.</p></div><button class="btn" id="clear-chat" ${chatLog.length ? "" : "disabled"}>Clear chat</button></div>
+      </section>
+
+      ${isOwner() ? `<section class="panel set-sec">
+        <h2>Team and connections</h2>
+        <div class="set-row"><div><strong>AI providers</strong>
+          <p class="sub">${providers ? (providers.length ? "The assistant asks these in order, and uses built-in mode if none can answer." : "None yet. Without one, the assistant runs in built-in mode.") : "Couldn’t load providers."}</p>
+          ${providers?.length ? `<ol class="set-prov">${providers.map(p => { const [cls, label] = aiStatus(p); return `<li><span class="pname">${esc(p.name)}</span> <span class="sku">${esc(p.model)}</span>${label ? ` <span class="pill ${cls}">${label}</span>` : ""}</li>`; }).join("")}</ol>` : ""}</div>
+          <a class="btn" href="#/ai">${providers?.length ? "Manage" : "Add a provider"}</a></div>
+        <div class="set-row"><div><strong>Team</strong><p class="sub">${team ? (staff.length ? `${plural(staff.length, "employee", "employees")}, ${staff.filter(u => u.active).length} active. Choose what each one can do.` : "No employees yet. Create logins and choose what each person can do.") : "Couldn’t load the team."}</p></div><a class="btn" href="#/team">${staff.length ? "Manage" : "Add an employee"}</a></div>
+        <div class="set-row"><div><strong>Point of sale</strong><p class="sub">Connect Square, Clover or another register so sales update stock automatically.</p></div><a class="btn" href="#/pos">Manage</a></div>
+      </section>
+
+      <section class="panel set-sec">
+        <h2>Data</h2>
+        <div class="set-row"><div><strong>Export inventory</strong><p class="sub">Download every product, with quantity and value, as a CSV file.</p></div><button class="btn" id="export">${icon("download")}Export CSV</button></div>
+      </section>` : ""}`;
+
+    view.querySelector("#out").onclick = logout;
+    view.querySelector("#export")?.addEventListener("click", exportCsv);
+    view.querySelectorAll('input[name="theme"]').forEach(r => r.onchange = () => { store.set(THEME_KEY, r.value); applyTheme(); });
+    view.querySelectorAll('input[name="assist"]').forEach(r => r.onchange = () => { store.set(ASSIST_KEY, r.value); syncAssistant(); toast(r.value === "1" ? "Assistant button is on." : "Assistant button is off."); });
+    view.querySelector("#reset-pos").onclick = () => {
+      store.del(POS_KEY); assist.pos = null; placeAssistant(); toast("Assistant button moved back to the corner.");
+    };
+    view.querySelector("#clear-chat").onclick = () => { chatLog.length = 0; if (assist.panel) drawChat(); toast("Chat cleared."); route(); };
+    view.querySelector("#pw").onsubmit = async e => {
+      e.preventDefault();
+      const f = e.target, $err = view.querySelector("#pw-err"), btn = f.querySelector("button");
+      $err.textContent = "";
+      if (!f.cur.value) return void ($err.textContent = "Enter your current password.");
+      if (f.new.value.length < 8) return void ($err.textContent = "The new password must be at least 8 characters.");
+      if (f.new.value !== f.rep.value) return void ($err.textContent = "The new passwords don’t match.");
+      btn.disabled = true;
+      try {
+        await api("/auth/password", { method: "POST", body: { current_password: f.cur.value, new_password: f.new.value } });
+        f.reset(); toast("Password updated.");
+      } catch (err) { $err.textContent = err.message; }
+      finally { btn.disabled = false; }
+    };
+  }
+
+  // ---------- team (owners only) ----------
+  async function viewTeam() {
+    if (!isOwner()) { location.hash = "#/dashboard"; return; }
+    const view = shell("team");
+    const people = await api("/team");
+    const owners = people.filter(u => u.role === "owner"), staff = people.filter(u => u.role !== "owner");
+    const checks = (cur, name) => Object.entries(ACCESS).map(([k, [label, hint, def]]) => `
+      <label class="perm"><input type="checkbox" ${name ? `name="${name}"` : `data-k="${k}"`} value="${k}" ${(cur?.[k] ?? def) ? "checked" : ""}><span><strong>${label}</strong><small>${hint}</small></span></label>`).join("");
+    view.innerHTML = `
+      <div class="page-head"><div><h1>Team</h1><p class="sub">Create a login for each employee and choose what they can do. Owners always have full access.</p></div>
+        <button class="btn primary" id="add">Add employee</button></div>
+      <p class="hint team-note">Every employee can look up products, the dashboard and low-stock alerts, and use the assistant for the things they’re allowed to do.</p>
+      ${staff.length ? staff.map(u => `
+        <section class="panel member ${u.active ? "" : "is-off"}" data-id="${u.id}">
+          <div class="member-head">
+            <div><strong class="member-name">${esc(u.username)}</strong> <span class="pill ${u.active ? "ok" : "low"}">${u.active ? "Active" : "Turned off"}</span></div>
+            <div class="row-actions"><button class="btn small" data-pw>Reset password</button><button class="btn small" data-toggle>${u.active ? "Turn off" : "Turn on"}</button><button class="btn small danger" data-del>Delete</button></div>
+          </div>
+          <div class="perms" role="group" aria-label="What ${esc(u.username)} can do">${checks(u.access)}</div>
+        </section>`).join("")
+        : `<div class="panel"><h2>No employees yet</h2><p class="sub">Add your first employee. They log in with the username and password you set, and they can change the password in Settings.</p></div>`}
+      <section class="panel member"><div class="member-head"><div><strong class="member-name">${owners.map(o => esc(o.username)).join(", ")}</strong> <span class="pill ok">${owners.length > 1 ? "Owners" : "Owner"}</span></div></div>
+        <p class="sub" style="margin:0">Full access to everything, including this page. Owner accounts can’t be changed here.</p></section>`;
+
+    view.querySelector("#add").onclick = () => openModal(`<form novalidate>
+      ${modalHead("Add employee")}
+      <label class="field">Username<input class="input" name="username" autocomplete="off" required placeholder="e.g. sam" maxlength="50"></label>
+      <label class="field">Password<input class="input" name="password" type="text" autocomplete="off" required minlength="8" placeholder="At least 8 characters"></label>
+      <fieldset class="perm-set"><legend>What can they do?</legend>${checks(null, "access")}</fieldset>
+      <p class="err"></p>
+      <div class="modal-foot"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Create employee</button></div></form>`, async f => {
+      const username = f.username.value.trim().toLowerCase();
+      if (!/^[a-z0-9][a-z0-9._-]{2,49}$/.test(username)) throw new Error("Username: 3-50 letters, numbers, dots, dashes or underscores.");
+      if (f.password.value.length < 8) throw new Error("The password must be at least 8 characters.");
+      const access = Object.fromEntries([...f.querySelectorAll('input[name="access"]')].map(c => [c.value, c.checked]));
+      await api("/team", { method: "POST", body: { username, password: f.password.value, access } });
+      toast(`Added ${username}. Share the password with them.`); route();
+    });
+
+    view.querySelectorAll(".member[data-id]").forEach(card => {
+      const u = staff.find(x => x.id === +card.dataset.id);
+      card.querySelectorAll("input[data-k]").forEach(c => c.onchange = async () => {
+        c.disabled = true;
+        try { await api(`/team/${u.id}`, { method: "PATCH", body: { access: { [c.dataset.k]: c.checked } } }); u.access[c.dataset.k] = c.checked; toast(`Saved for ${u.username}.`); }
+        catch (e) { c.checked = !c.checked; fail(e); }
+        finally { c.disabled = false; }
+      });
+      card.querySelector("[data-toggle]").onclick = async () => {
+        try { await api(`/team/${u.id}`, { method: "PATCH", body: { active: !u.active } }); toast(u.active ? `${u.username} is turned off and signed out.` : `${u.username} can log in again.`); route(); }
+        catch (e) { fail(e); }
+      };
+      card.querySelector("[data-pw]").onclick = () => openModal(`<form novalidate>
+        ${modalHead(`Reset password for ${u.username}`)}
+        <label class="field">New password<input class="input" name="pw" type="text" autocomplete="off" required minlength="8" placeholder="At least 8 characters"></label>
+        <p class="hint" style="margin:0">Share it with them. They can change it in Settings.</p><p class="err"></p>
+        <div class="modal-foot"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Reset password</button></div></form>`, async f => {
+        if (f.pw.value.length < 8) throw new Error("The password must be at least 8 characters.");
+        await api(`/team/${u.id}/password`, { method: "POST", body: { new_password: f.pw.value } });
+        toast(`Password reset for ${u.username}.`);
+      });
+      card.querySelector("[data-del]").onclick = () => confirmBox(`Delete ${u.username}?`, "They won’t be able to log in any more. Their past sales and deliveries stay in the history. To keep the account but stop them logging in, use Turn off instead.", "Delete", async () => {
+        await api(`/team/${u.id}`, { method: "DELETE" }); toast(`Deleted ${u.username}.`); route();
+      });
+    });
+  }
+
   // ---------- router ----------
-  const VIEWS = { dashboard: viewDashboard, products: viewProducts, record: viewRecord, history: viewHistory, suppliers: viewSuppliers, assistant: viewAssistant, pos: viewPos, ai: viewAi };
+  const VIEWS = { dashboard: viewDashboard, products: viewProducts, record: viewRecord, history: viewHistory, suppliers: viewSuppliers, assistant: viewAssistant, settings: viewSettings, team: viewTeam, pos: viewPos, ai: viewAi };
 
   async function route() {
     const [path, query] = (location.hash.replace(/^#\/?/, "") || "dashboard").split("?");
-    if (!session.token) { if (path !== "login") location.hash = "#/login"; return viewLogin(); }
+    if (!session.token) { unmountAssistant(); if (path !== "login") location.hash = "#/login"; return viewLogin(); }
     if (path === "login") { location.hash = "#/dashboard"; return; }
+    if (!meFresh) {   // an owner may have changed this account's access since the last visit
+      meFresh = true;
+      try { const me = await api("/auth/me"); saveSession(session.token, { username: me.username, role: me.role, access: me.access }); }
+      catch { if (!session.token) return; }
+    }
+    syncAssistant();
     const fn = VIEWS[path] || viewDashboard;
     if ($modal.open) $modal.close();
     try { await fn(new URLSearchParams(query || "")); }

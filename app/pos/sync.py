@@ -110,7 +110,7 @@ def apply_lines(db: Session, conn: PosConnection, lines: Iterable[SaleLine]) -> 
                 else:
                     mtype, change, note = MovementType.ADJUSTMENT, -line.quantity, f"{conn.name} refund, order {line.order_id}"
                 try:
-                    movement = services._apply_movement(db, product, mtype, change, note[:200])
+                    movement = services._apply_movement(db, product, mtype, change, note[:200], f"POS: {conn.name}"[:80])
                     db.flush()
                     event.movement_id = movement.id
                     event.status = "applied"

@@ -6,6 +6,7 @@ product quantity and writes a StockMovement row in the same transaction.
 from typing import Optional, Union
 import csv
 import io
+import re
 from decimal import Decimal
 
 from sqlalchemy import func, select
@@ -39,6 +40,28 @@ def list_suppliers(db: Session) -> list[Supplier]:
 
 # ---------- Products ----------
 
+def normalize_upc(value) -> Optional[str]:
+    """Clean a barcode typed or scanned in: digits only, 8-14 long (UPC-E/EAN-8, UPC-A, EAN-13, GTIN-14)."""
+    if value is None:
+        return None
+    digits = re.sub(r"[\s-]", "", str(value))
+    if not digits:
+        return None
+    if not digits.isdigit() or not 8 <= len(digits) <= 14:
+        raise InventoryError("A barcode (UPC/EAN) is 8 to 14 digits, numbers only.")
+    return digits
+
+
+def find_by_upc(db: Session, code: str) -> Optional[Product]:
+    """Find a product by barcode. A UPC-A scanned as EAN-13 (extra leading 0) still matches."""
+    digits = re.sub(r"[\s-]", "", str(code))
+    if not digits.isdigit():
+        return None
+    core = digits.lstrip("0") or "0"
+    variants = {digits} | {core.zfill(n) for n in (8, 12, 13, 14)}
+    return db.scalar(select(Product).where(Product.upc.in_(variants)))
+
+
 def create_product(
     db: Session,
     sku: str,
@@ -49,8 +72,13 @@ def create_product(
     reorder_level: int = 5,
     category: str = "General",
     supplier_id: Optional[int] = None,
+    upc: Optional[str] = None,
+    recorded_by: Optional[str] = None,
 ) -> Product:
     sku, name = sku.strip().upper(), name.strip()
+    upc = normalize_upc(upc)
+    if upc and (other := find_by_upc(db, upc)):
+        raise InventoryError(f"Barcode {upc} already belongs to {other.name}.")
     if not sku or not name:
         raise InventoryError("SKU and name are required.")
     if price < 0 or cost < 0:
@@ -65,12 +93,12 @@ def create_product(
     product = Product(
         sku=sku, name=name, category=category.strip() or "General",
         price=Decimal(str(price)), cost=Decimal(str(cost)),
-        quantity=0, reorder_level=reorder_level, supplier_id=supplier_id,
+        quantity=0, reorder_level=reorder_level, supplier_id=supplier_id, upc=upc,
     )
     db.add(product)
     db.flush()
     if quantity:
-        _apply_movement(db, product, MovementType.ADJUSTMENT, quantity, "Opening stock")
+        _apply_movement(db, product, MovementType.ADJUSTMENT, quantity, "Opening stock", recorded_by)
     db.commit()
     db.refresh(product)
     return product
@@ -78,6 +106,11 @@ def create_product(
 
 def update_product(db: Session, product_id: int, **fields) -> Product:
     product = get_product(db, product_id)
+    if "upc" in fields:   # may be cleared by sending null, so it's handled apart from the others
+        upc = normalize_upc(fields.pop("upc"))
+        if upc and (other := find_by_upc(db, upc)) and other.id != product.id:
+            raise InventoryError(f"Barcode {upc} already belongs to {other.name}.")
+        product.upc = upc
     allowed = {"name", "category", "price", "cost", "reorder_level", "supplier_id"}
     for key, value in fields.items():
         if key not in allowed or value is None:
@@ -107,9 +140,11 @@ def get_product(db: Session, product_id: int) -> Product:
 
 
 def find_product(db: Session, sku_or_name: str) -> Product:
-    """Look a product up by exact SKU, then by case-insensitive name."""
+    """Look a product up by exact SKU, then barcode, then case-insensitive name."""
     term = sku_or_name.strip()
     product = db.scalar(select(Product).where(Product.sku == term.upper()))
+    if product is None and re.fullmatch(r"[\d\s-]{8,20}", term):
+        product = find_by_upc(db, term)
     if product is None:
         product = db.scalar(select(Product).where(func.lower(Product.name) == term.lower()))
     if product is None:
@@ -121,7 +156,7 @@ def search_products(db: Session, query: str = "", category: Optional[str] = None
     stmt = select(Product).order_by(Product.name)
     if query:
         like = f"%{query.strip().lower()}%"
-        stmt = stmt.where(func.lower(Product.name).like(like) | func.lower(Product.sku).like(like))
+        stmt = stmt.where(func.lower(Product.name).like(like) | func.lower(Product.sku).like(like) | Product.upc.like(like))
     if category:
         stmt = stmt.where(Product.category == category)
     return list(db.scalars(stmt))
@@ -129,7 +164,8 @@ def search_products(db: Session, query: str = "", category: Optional[str] = None
 
 # ---------- Stock movements ----------
 
-def _apply_movement(db: Session, product: Product, mtype: MovementType, change: int, note: Optional[str]):
+def _apply_movement(db: Session, product: Product, mtype: MovementType, change: int, note: Optional[str],
+                    recorded_by: Optional[str] = None):
     new_qty = product.quantity + change
     if new_qty < 0:
         raise InventoryError(
@@ -137,13 +173,15 @@ def _apply_movement(db: Session, product: Product, mtype: MovementType, change: 
         )
     product.quantity = new_qty
     movement = StockMovement(
-        product_id=product.id, type=mtype.value, change=change, quantity_after=new_qty, note=note
+        product_id=product.id, type=mtype.value, change=change, quantity_after=new_qty, note=note,
+        recorded_by=recorded_by,
     )
     db.add(movement)
     return movement
 
 
-def record_movement(db: Session, product_id: int, mtype: Union[MovementType, str], amount: int, note: Optional[str] = None) -> StockMovement:
+def record_movement(db: Session, product_id: int, mtype: Union[MovementType, str], amount: int, note: Optional[str] = None,
+                    recorded_by: Optional[str] = None) -> StockMovement:
     """Record a sale, delivery or adjustment in a single transaction.
 
     For sales and deliveries `amount` must be positive; the sign is applied here.
@@ -161,7 +199,7 @@ def record_movement(db: Session, product_id: int, mtype: Union[MovementType, str
         product = db.scalar(select(Product).where(Product.id == product_id).with_for_update())
         if product is None:
             raise InventoryError(f"Product {product_id} not found.")
-        movement = _apply_movement(db, product, mtype, change, note)
+        movement = _apply_movement(db, product, mtype, change, note, recorded_by)
         db.commit()
     except Exception:
         db.rollback()
@@ -219,11 +257,11 @@ def dashboard_summary(db: Session) -> dict:
 def inventory_csv(db: Session) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["SKU", "Name", "Category", "Supplier", "Price", "Cost", "Quantity", "Reorder level", "Low stock"])
+    writer.writerow(["SKU", "Name", "Category", "Supplier", "Price", "Cost", "Quantity", "Reorder level", "Low stock", "Barcode"])
     for p in search_products(db):
         writer.writerow([
             p.sku, p.name, p.category, p.supplier.name if p.supplier else "",
             f"{Decimal(p.price):.2f}", f"{Decimal(p.cost):.2f}", p.quantity, p.reorder_level,
-            "yes" if p.is_low_stock else "no",
+            "yes" if p.is_low_stock else "no", p.upc or "",
         ])
     return buf.getvalue()

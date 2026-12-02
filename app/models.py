@@ -1,9 +1,10 @@
 """SQLAlchemy models: users, suppliers, products and stock movements."""
+import json
 from typing import Optional
 from datetime import datetime, timezone
 from enum import Enum
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, true, CheckConstraint, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -24,6 +25,16 @@ class MovementType(str, Enum):
     ADJUSTMENT = "adjustment"  # manual correction (+ or -), e.g. damaged items
 
 
+# What an owner can switch on or off for each employee (owners always have everything).
+ACCESS_LABELS = {
+    "sell": "Record sales",
+    "receive": "Record deliveries",
+    "adjust": "Adjust stock",
+    "history": "See stock history",
+}
+ACCESS_DEFAULTS = {"sell": True, "receive": True, "adjust": False, "history": True}
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -31,6 +42,21 @@ class User(Base):
     username: Mapped[str] = mapped_column(String(50), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(200))
     role: Mapped[str] = mapped_column(String(20), default=Role.EMPLOYEE.value)
+    active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    permissions: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON; None = defaults
+
+    @property
+    def access(self) -> dict:
+        """What this user may do, e.g. {"sell": True, "adjust": False, ...}."""
+        if self.role == Role.OWNER.value:
+            return {k: True for k in ACCESS_LABELS}
+        stored = {}
+        if self.permissions:
+            try:
+                stored = json.loads(self.permissions)
+            except ValueError:
+                stored = {}
+        return {k: bool(stored.get(k, d)) for k, d in ACCESS_DEFAULTS.items()}
 
 
 class Supplier(Base):
@@ -53,6 +79,7 @@ class Product(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     sku: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    upc: Mapped[Optional[str]] = mapped_column(String(14), unique=True, index=True, nullable=True)  # barcode (UPC/EAN)
     name: Mapped[str] = mapped_column(String(120), index=True)
     category: Mapped[str] = mapped_column(String(60), default="General")
     price: Mapped[float] = mapped_column(Numeric(10, 2))  # selling price
@@ -82,6 +109,9 @@ class StockMovement(Base):
     change: Mapped[int] = mapped_column(Integer)  # signed: negative for sales
     quantity_after: Mapped[int] = mapped_column(Integer)
     note: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    # Who made the change: a username (kept as text so it survives the account being deleted),
+    # or "POS: <name>" for sales that arrive from a register. None for entries made before this was tracked.
+    recorded_by: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     product: Mapped[Product] = relationship(back_populates="movements")

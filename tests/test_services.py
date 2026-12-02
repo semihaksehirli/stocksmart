@@ -88,4 +88,4 @@ def test_csv_export(db):
     make_product(db, sku="A-1", qty=1, reorder=2, supplier_id=sup.id)
     lines = services.inventory_csv(db).strip().splitlines()
     assert lines[0].startswith("SKU,Name")
-    assert lines[1] == "A-1,Item A-1,General,Acme,5.00,2.00,1,2,yes"
+    assert lines[1] == "A-1,Item A-1,General,Acme,5.00,2.00,1,2,yes,"   # last column: barcode (none)
