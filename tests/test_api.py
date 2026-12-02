@@ -88,3 +88,18 @@ def test_assistant_built_in_mode(client, monkeypatch):
     r = client.post("/assistant", json={"message": "check COF-001"}, headers=owner)
     assert r.status_code == 200 and r.json()["mode"] == "built-in"
     assert "10 on hand" in r.json()["reply"]
+
+
+def test_change_password(client):
+    owner = login(client, "owner", "owner1234")
+    # wrong current password, too short, and unchanged are all rejected
+    assert client.post("/auth/password", json={"current_password": "bad", "new_password": "newpass123"}, headers=owner).status_code == 400
+    assert client.post("/auth/password", json={"current_password": "owner1234", "new_password": "short"}, headers=owner).status_code == 422
+    assert client.post("/auth/password", json={"current_password": "owner1234", "new_password": "owner1234"}, headers=owner).status_code == 400
+    assert client.post("/auth/password", json={"current_password": "owner1234", "new_password": "newpass123"}, headers=owner).status_code == 204
+    assert client.post("/auth/login", json={"username": "owner", "password": "owner1234"}).status_code == 401
+    assert client.post("/auth/login", json={"username": "owner", "password": "newpass123"}).status_code == 200
+
+
+def test_change_password_requires_login(client):
+    assert client.post("/auth/password", json={"current_password": "x", "new_password": "newpass123"}).status_code == 401

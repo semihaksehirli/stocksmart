@@ -35,6 +35,13 @@ PRODUCTS = [
 ]
 
 
+def demo_upc(n: int) -> str:
+    """A valid 12-digit UPC-A for demo product number n (11 digits + check digit)."""
+    base = f"72345{n:06d}"
+    total = sum(int(c) * (3 if i % 2 == 0 else 1) for i, c in enumerate(base))
+    return base + str((10 - total % 10) % 10)
+
+
 def seed(reset_sales: bool = True) -> None:
     init_db()
     random.seed(42)
@@ -47,10 +54,10 @@ def seed(reset_sales: bool = True) -> None:
             return
         suppliers = [services.create_supplier(db, *s) for s in SUPPLIERS]
         products = []
-        for sku, name, cat, price, cost, qty, reorder, sup in PRODUCTS:
+        for i, (sku, name, cat, price, cost, qty, reorder, sup) in enumerate(PRODUCTS, start=1):
             products.append(services.create_product(
                 db, sku=sku, name=name, category=cat, price=price, cost=cost,
-                quantity=qty + 20, reorder_level=reorder, supplier_id=suppliers[sup].id,
+                quantity=qty + 20, reorder_level=reorder, supplier_id=suppliers[sup].id, upc=demo_upc(i),
             ))
         # Simulate a couple of weeks of sales so reports have data.
         for p, (_, _, _, _, _, target_qty, _, _) in zip(products, PRODUCTS):

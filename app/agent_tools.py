@@ -12,6 +12,8 @@ Modes:
 """
 import json
 import os
+from contextvars import ContextVar
+from typing import Optional
 
 from app import services
 from app.db import SessionLocal
@@ -44,12 +46,17 @@ def list_low_stock() -> str:
         )
 
 
+# Who is asking right now (set by the API), so stock the assistant changes is credited to them.
+acting_user: ContextVar[Optional[str]] = ContextVar("acting_user", default=None)
+
+
 def record_sale(product: str, quantity: int) -> str:
     """Record a sale, which lowers the product's stock."""
     with SessionLocal() as db:
         try:
             p = services.find_product(db, product)
-            m = services.record_movement(db, p.id, MovementType.SALE, int(quantity), "Recorded by assistant")
+            m = services.record_movement(db, p.id, MovementType.SALE, int(quantity), "Recorded by assistant",
+                                         recorded_by=acting_user.get())
         except services.InventoryError as exc:
             return str(exc)
         return f"Recorded sale of {quantity} x {p.name}. {m.quantity_after} left."
@@ -60,7 +67,8 @@ def record_delivery(product: str, quantity: int) -> str:
     with SessionLocal() as db:
         try:
             p = services.find_product(db, product)
-            m = services.record_movement(db, p.id, MovementType.DELIVERY, int(quantity), "Recorded by assistant")
+            m = services.record_movement(db, p.id, MovementType.DELIVERY, int(quantity), "Recorded by assistant",
+                                         recorded_by=acting_user.get())
         except services.InventoryError as exc:
             return str(exc)
         return f"Recorded delivery of {quantity} x {p.name}. Now {m.quantity_after} on hand."
@@ -98,17 +106,28 @@ TOOL_SCHEMAS = [
 
 # ---------- built-in mode ----------
 
-def answer_offline(message: str) -> str:
+WRITE_LABELS = {"record_sale": "record sales", "record_delivery": "record deliveries"}
+
+
+def _denied(name: str, allow=None):
+    """A refusal message if this user may not run the (stock-changing) tool. allow=None means everything."""
+    if allow is None or name not in WRITE_LABELS or name in allow:
+        return None
+    return f"You don't have permission to {WRITE_LABELS[name]}. Ask an owner to turn it on."
+
+
+def answer_offline(message: str, allow=None) -> str:
     text = message.lower()
     words = message.replace(",", " ").replace("?", " ").split()
     sku = next((w.upper() for w in words if "-" in w and w[:3].isalpha()), None)
-    qty = next((int(w) for w in words if w.isdigit()), None)
+    sku = sku or next((w for w in words if w.isdigit() and 8 <= len(w) <= 14), None)   # a scanned barcode
+    qty = next((int(w) for w in words if w.isdigit() and len(w) < 8), None)
     if "low" in text or "reorder" in text or "running out" in text:
         return list_low_stock()
     if ("sold" in text or "sale" in text) and sku and qty:
-        return record_sale(sku, qty)
+        return _denied("record_sale", allow) or record_sale(sku, qty)
     if ("deliver" in text or "received" in text or "arrived" in text) and sku and qty:
-        return record_delivery(sku, qty)
+        return _denied("record_delivery", allow) or record_delivery(sku, qty)
     if sku:
         return check_stock(sku)
     if "report" in text or "summary" in text or "value" in text or "top" in text:
@@ -202,7 +221,7 @@ def llm_enabled() -> bool:
         return bool(env_provider())
 
 
-def answer_full(message: str, history=None):
+def answer_full(message: str, history=None, allow=None):
     """Answer with the first AI provider that works; fall back to built-in mode. Returns a ChainResult."""
     from app.ai import ChainResult, run_chain
 
@@ -211,13 +230,19 @@ def answer_full(message: str, history=None):
     except Exception:  # e.g. settings table missing: still answer
         chain = [p for p in [env_provider()] if p]
     if not chain:
-        return ChainResult(answer_offline(message))
+        return ChainResult(answer_offline(message, allow))
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     for turn in (history or [])[-8:]:
         if turn.get("role") in ("user", "assistant") and turn.get("content"):
             messages.append({"role": turn["role"], "content": str(turn["content"])[:2000]})
     messages.append({"role": "user", "content": message})
-    result = run_chain(chain, messages, TOOL_SCHEMAS, execute_tool, lambda: answer_offline(message))
+    tools = [t for t in TOOL_SCHEMAS if not _denied(t["function"]["name"], allow)]
+
+    def run_tool(name, args):
+        refusal = _denied(name, allow)
+        return (refusal, False) if refusal else execute_tool(name, args)
+
+    result = run_chain(chain, messages, tools, run_tool, lambda: answer_offline(message, allow))
     try:
         record_attempts(result.attempts)
     except Exception:
