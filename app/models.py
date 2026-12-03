@@ -200,3 +200,19 @@ class AiProvider(Base):
     last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     cooldown_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Report(Base):
+    """A saved report. Who made it and how is kept as text so it survives the account being deleted."""
+
+    __tablename__ = "reports"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(String(120))
+    body: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(String(20), default="written")      # "snapshot" (made from live data) or "written"
+    created_by: Mapped[str] = mapped_column(String(80))                   # username
+    created_role: Mapped[str] = mapped_column(String(20), default="employee")   # owner / employee
+    via: Mapped[str] = mapped_column(String(20), default="manual")        # "manual" or "assistant"
+    note: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)   # e.g. "Created by the AI assistant for employee sam"
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

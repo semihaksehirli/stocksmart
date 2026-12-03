@@ -23,6 +23,17 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 init_db()
 root = FastAPI(title="StockSmart", docs_url=None, redoc_url=None)
+
+
+@root.middleware("http")
+async def no_stale_frontend(request, call_next):
+    """Browsers must re-check the page files every time, so an update shows up without a hard refresh."""
+    response = await call_next(request)
+    if not request.url.path.startswith("/api"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 root.mount("/api", api_app)
 root.mount("/", StaticFiles(directory=FRONTEND, html=True), name="frontend")
 

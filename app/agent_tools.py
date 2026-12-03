@@ -15,6 +15,8 @@ import os
 from contextvars import ContextVar
 from typing import Optional
 
+from sqlalchemy import select
+
 from app import services
 from app.db import SessionLocal
 from app.models import MovementType
@@ -88,7 +90,40 @@ def inventory_report() -> str:
     ])
 
 
-TOOLS = {f.__name__: f for f in [check_stock, list_low_stock, record_sale, record_delivery, inventory_report]}
+def list_products(category: str = "") -> str:
+    """List products with quantity, reorder level, price and supplier. Optionally only one category."""
+    with SessionLocal() as db:
+        items = services.search_products(db, category=category or None)
+        return "\n".join(
+            f"{p.name} [{p.sku}] {p.category or 'Uncategorized'}: {p.quantity} on hand (reorder at {p.reorder_level}), "
+            f"${float(p.price):.2f}" + (f", supplier: {p.supplier.name}" if p.supplier else "") for p in items
+        ) or "No products found."
+
+
+def recent_changes(limit: int = 15) -> str:
+    """Latest stock changes (sales, deliveries, adjustments) with who recorded each."""
+    from app.models import StockMovement
+    with SessionLocal() as db:
+        rows = list(db.scalars(select(StockMovement).order_by(StockMovement.id.desc()).limit(max(1, min(int(limit), 50)))))
+        return "\n".join(
+            f"{m.created_at:%Y-%m-%d %H:%M} {m.type} {m.change:+d} {m.product.name}, {m.quantity_after} left, "
+            f"by {m.recorded_by or 'unknown'}" + (f" ({m.note})" if m.note else "") for m in rows) or "No stock changes yet."
+
+
+def create_report(title: str = "", content: str = "") -> str:
+    """Save a report in the Reports section. Write the full report text in `content` from data you gathered with
+    the other tools. If content is empty, a standard inventory snapshot is saved instead."""
+    from app import reports
+    from app.models import User
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.username == acting_user.get())) if acting_user.get() else None
+        if user is None:
+            return "I can't save a report without knowing who is asking. Sign in and try again."
+        r = reports.create_report(db, user, title or None, content or None, via="assistant")
+        return f"Saved report \"{r.title}\" (#{r.id}) in the Reports section, credited to {user.username} via the assistant."
+
+
+TOOLS = {f.__name__: f for f in [check_stock, list_low_stock, record_sale, record_delivery, inventory_report, list_products, recent_changes, create_report]}
 
 _PRODUCT = {"type": "string", "description": "Product SKU (e.g. COF-001) or exact name"}
 _QTY = {"type": "integer", "minimum": 1, "description": "Number of units"}
@@ -100,6 +135,11 @@ TOOL_SCHEMAS = [
         ("record_sale", record_sale, {"type": "object", "properties": {"product": _PRODUCT, "quantity": _QTY}, "required": ["product", "quantity"]}),
         ("record_delivery", record_delivery, {"type": "object", "properties": {"product": _PRODUCT, "quantity": _QTY}, "required": ["product", "quantity"]}),
         ("inventory_report", inventory_report, {"type": "object", "properties": {}}),
+        ("list_products", list_products, {"type": "object", "properties": {"category": {"type": "string"}}}),
+        ("recent_changes", recent_changes, {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 50}}}),
+        ("create_report", create_report, {"type": "object", "properties": {
+            "title": {"type": "string", "description": "Short report title"},
+            "content": {"type": "string", "description": "The complete report text, written from real data gathered with the other tools"}}}),
     ]
 ]
 
@@ -130,10 +170,12 @@ def answer_offline(message: str, allow=None) -> str:
         return _denied("record_delivery", allow) or record_delivery(sku, qty)
     if sku:
         return check_stock(sku)
+    if wants_report(message):
+        return create_report()
     if "report" in text or "summary" in text or "value" in text or "top" in text:
         return inventory_report()
     return ("I can help with: 'what's running low?', 'check COF-002', "
-            "'sold 3 SNK-001', 'received 12 DAI-002', or 'give me a report'.")
+            "'sold 3 SNK-001', 'received 12 DAI-002', 'give me a report' or 'create a report'.")
 
 
 # ---------- LLM mode ----------
@@ -141,7 +183,10 @@ def answer_offline(message: str, allow=None) -> str:
 SYSTEM_PROMPT = (
     "You are StockSmart's inventory assistant for a small shop. Use the tools to answer; "
     "never invent stock numbers. Keep answers short. Before recording a sale or delivery, "
-    "make sure the user clearly asked for it."
+    "make sure the user clearly asked for it. When asked to create, make or save a report on anything, first gather "
+    "the real data with the other tools (list_products, list_low_stock, recent_changes, inventory_report, check_stock), "
+    "then call create_report once with a title and the full report text in `content`. Never invent numbers. "
+    "When only asked how things look, just answer."
 )
 
 
@@ -221,6 +266,17 @@ def llm_enabled() -> bool:
         return bool(env_provider())
 
 
+def wants_report(message: str) -> bool:
+    text = message.lower()
+    return "report" in text and any(w in text for w in ("create", "make", "generate", "save", "write", "new", "build", "prepare"))
+
+
+def current_data() -> str:
+    """Real shop data, given to the model up front when it writes a report, so it works from facts."""
+    return "\n\n".join(["PRODUCTS:\n" + list_products(), "LOW STOCK:\n" + list_low_stock(),
+                         "SUMMARY:\n" + inventory_report(), "RECENT STOCK CHANGES:\n" + recent_changes(15)])
+
+
 def answer_full(message: str, history=None, allow=None):
     """Answer with the first AI provider that works; fall back to built-in mode. Returns a ChainResult."""
     from app.ai import ChainResult, run_chain
@@ -235,6 +291,11 @@ def answer_full(message: str, history=None, allow=None):
     for turn in (history or [])[-8:]:
         if turn.get("role") in ("user", "assistant") and turn.get("content"):
             messages.append({"role": turn["role"], "content": str(turn["content"])[:2000]})
+    if wants_report(message):
+        messages.append({"role": "system", "content": (
+            "The user wants a saved report. Here is the real, current data. Write the report ONLY from it, then call "
+            "create_report once with a title and the full text in `content`. After the tool returns, reply with one short "
+            "sentence confirming it was saved.\n\n" + current_data())})
     messages.append({"role": "user", "content": message})
     tools = [t for t in TOOL_SCHEMAS if not _denied(t["function"]["name"], allow)]
 

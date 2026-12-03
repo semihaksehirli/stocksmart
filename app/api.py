@@ -293,5 +293,7 @@ app.include_router(pos_router)
 
 # AI providers for the assistant: see app/ai_api.py
 from app.ai_api import router as ai_router  # noqa: E402
+from app.reports_api import router as reports_router  # noqa: E402
 
 app.include_router(ai_router)
+app.include_router(reports_router)
