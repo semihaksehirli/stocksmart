@@ -376,3 +376,7 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 
 /* barcodes */
 .upc { font-variant-numeric: tabular-nums; letter-spacing: .02em; }
+
+.pill.ai { white-space: nowrap; background: #ece6fa; color: #5b3fb0; }
+.report-body { white-space: pre-wrap; background: var(--bg, #f1f3f6); border-radius: 10px; padding: 12px 14px; max-height: 50vh; overflow: auto; font: 13.5px/1.5 ui-monospace, Menlo, monospace; }
+.head-actions { display: flex; gap: 8px; flex-wrap: wrap; }

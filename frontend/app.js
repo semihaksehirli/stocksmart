@@ -113,6 +113,7 @@
     search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
     download: '<path d="M12 3v12m0 0-4-4m4 4 4-4M4 19h16"/>',
     close: '<path d="M6 6l12 12M18 6 6 18"/>',
+    reports: '<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/>',
   };
   const icon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 
@@ -153,6 +154,7 @@
     ["record", "Record stock"],
     ["history", "History", null, "history"],
     ["suppliers", "Suppliers"],
+    ["reports", "Reports"],
     ["pos", "Point of sale", "owner"],
     ["team", "Team", "owner"],
     ["settings", "Settings"],
@@ -365,6 +367,18 @@
       document.body.append(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       toast("Exported inventory CSV.");
+    } catch (e) { fail(e); }
+  }
+
+  async function downloadReport(id, format, title) {
+    try {
+      const res = await api(`/saved-reports/${id}/download?format=${format}`, { raw: true });
+      const url = URL.createObjectURL(await res.blob());
+      const name = (title || "report").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50) || "report";
+      const a = Object.assign(document.createElement("a"), { href: url, download: `${name}.${format}` });
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast(`Downloaded ${format.toUpperCase()}.`);
     } catch (e) { fail(e); }
   }
 
@@ -583,7 +597,7 @@
         <select class="input" id="wf" aria-label="Filter by person"><option value="">Everyone</option>${[...new Set(moves.map(m => m.recorded_by).filter(Boolean))].sort().map(n => `<option>${esc(n)}</option>`).join("")}</select>
       </div>
       <div class="table-wrap"><table>
-        <thead><tr><th>When</th><th>Product</th><th>Type</th><th class="num">Change</th><th class="num hide-sm">On hand after</th><th>By</th><th class="hide-sm">Note</th></tr></thead>
+        <thead><tr><th>When</th><th>Product</th><th>Type</th><th class="num">Change</th><th class="num hide-sm">On hand after</th><th>By</th><th class="hide-sm">Note</th><th>Download</th></tr></thead>
         <tbody id="rows"></tbody></table></div>`;
     const $rows = view.querySelector("#rows"), $tf = view.querySelector("#tf"), $wf = view.querySelector("#wf");
     const draw = () => {
@@ -631,6 +645,55 @@
       if (!name) throw new Error("Enter the supplier's name.");
       await api("/suppliers", { method: "POST", body: { name, email: f.email.value.trim() || null, phone: f.phone.value.trim() || null } });
       toast(`Added supplier ${name}.`); cache.suppliers = null; route();
+    });
+  }
+
+  // ---------- reports ----------
+  async function viewReports() {
+    const view = shell("reports");
+    const list = await api("/saved-reports");
+    const by = r => `<strong>${esc(r.created_by)}</strong> <span class="hint">${esc(r.created_role)}</span>`;
+    const how = r => r.via === "assistant" ? '<span class="pill ai">AI assistant</span>' : '<span class="pill ok">By hand</span>';
+    view.innerHTML = `
+      <div class="page-head"><div><h1>Reports</h1><p class="sub">Saved reports, with who made each one. Ask the assistant to “create a report on …” and it appears here.</p></div>
+        <div class="head-actions"><button class="btn" id="snap">Generate stock report</button><button class="btn primary" id="write">Write a report</button></div></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Report</th><th>Made by</th><th>How</th><th class="hide-sm">When</th><th class="hide-sm">Note</th></tr></thead>
+        <tbody>${list.length ? list.map(r => `<tr><td class="pname"><a href="#/reports" data-id="${r.id}" class="open">${esc(r.title)}</a></td>
+          <td>${by(r)}</td><td>${how(r)}</td><td class="hide-sm">${when(r.created_at)}</td><td class="hide-sm hint">${esc(r.note || "")}</td>
+          <td class="dl"><button type="button" class="btn small" data-dl="pdf" data-id="${r.id}" data-t="${esc(r.title)}">PDF</button> <button type="button" class="btn small" data-dl="csv" data-id="${r.id}" data-t="${esc(r.title)}">CSV</button></td></tr>`).join("")
+          : `<tr><td colspan="6" class="empty">No reports yet. Generate one, write your own, or ask the assistant.</td></tr>`}</tbody>
+      </table></div>`;
+    view.querySelectorAll("a.open").forEach(a => a.onclick = async e => {
+      e.preventDefault();
+      const r = await api(`/saved-reports/${a.dataset.id}`);
+      openModal(`<form novalidate>${modalHead(r.title)}
+        <p class="sub">${esc(r.created_by)} (${esc(r.created_role)}) · ${r.via === "assistant" ? "AI assistant" : "written by hand"} · ${when(r.created_at)}</p>
+        ${r.note ? `<p class="hint">${esc(r.note)}</p>` : ""}
+        <pre class="report-body">${esc(r.body)}</pre><p class="err"></p>
+        <div class="modal-foot">${isOwner() ? '<button type="button" class="btn" id="del">Delete</button>' : ""}<button type="button" class="btn" id="dl-csv">Download CSV</button><button type="button" class="btn" id="dl-pdf">Download PDF</button><button type="button" class="btn primary" data-close>Close</button></div>
+      </form>`, async () => {});
+      $modal.querySelector("#dl-pdf").onclick = () => downloadReport(r.id, "pdf", r.title);
+      $modal.querySelector("#dl-csv").onclick = () => downloadReport(r.id, "csv", r.title);
+      $modal.querySelector("#del")?.addEventListener("click", async () => {
+        if (!confirm(`Delete "${r.title}"?`)) return;
+        try { await api(`/saved-reports/${r.id}`, { method: "DELETE" }); $modal.close(); toast("Report deleted."); route(); } catch (ex) { fail(ex); }
+      });
+    });
+    view.querySelectorAll("[data-dl]").forEach(b => b.onclick = () => downloadReport(b.dataset.id, b.dataset.dl, b.dataset.t));
+    view.querySelector("#snap").onclick = async e => {
+      e.target.disabled = true;
+      try { await api("/saved-reports", { method: "POST", body: {} }); toast("Report saved."); route(); } catch (ex) { fail(ex); e.target.disabled = false; }
+    };
+    view.querySelector("#write").onclick = () => openModal(`<form novalidate>${modalHead("Write a report")}
+      <label class="field">Title<input class="input" name="title" maxlength="120" required></label>
+      <label class="field">Report<textarea class="input" name="body" rows="10" required placeholder="What do you want to record?"></textarea></label><p class="err"></p>
+      <div class="modal-foot"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Save report</button></div>
+    </form>`, async f => {
+      const title = f.title.value.trim(), body = f.body.value.trim();
+      if (!title || !body) throw new Error("Add a title and some text.");
+      await api("/saved-reports", { method: "POST", body: { title, body } });
+      toast("Report saved."); route();
     });
   }
 
@@ -1266,7 +1329,7 @@ X-StockSmart-Signature: sha256=&lt;HMAC-SHA256 of body with your secret&gt;
   }
 
   // ---------- router ----------
-  const VIEWS = { dashboard: viewDashboard, products: viewProducts, record: viewRecord, history: viewHistory, suppliers: viewSuppliers, assistant: viewAssistant, settings: viewSettings, team: viewTeam, pos: viewPos, ai: viewAi };
+  const VIEWS = { dashboard: viewDashboard, products: viewProducts, record: viewRecord, history: viewHistory, suppliers: viewSuppliers, reports: viewReports, assistant: viewAssistant, settings: viewSettings, team: viewTeam, pos: viewPos, ai: viewAi };
 
   async function route() {
     const [path, query] = (location.hash.replace(/^#\/?/, "") || "dashboard").split("?");
